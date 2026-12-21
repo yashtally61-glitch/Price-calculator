@@ -300,10 +300,10 @@ def rs(x):
 
 
 # ---------------------------------------------------------------- UI
-def marketplace_tab():
+def marketplace_tab(up):
     st.caption("Pick an OMS SKU and compare price, bank settlement and profit on Amazon, Myntra and Flipkart.")
     with st.sidebar:
-        up = st.file_uploader("Amazon calculator sheet (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"])
+        st.subheader("Calculator settings")
         margin = st.number_input("Target profit % of price", 0.0, 80.0, 12.0, 0.5)
         cost_key = st.selectbox("Cost used", ["k", "pwn"], format_func=lambda x: "PWN + 50 (sheet)" if x == "k" else "PWN only")
         end9 = st.selectbox("Price ending", [True, False], format_func=lambda x: "Ends in 9" if x else "Exact rupee")
@@ -316,7 +316,7 @@ def marketplace_tab():
                            for k, v in DEFAULT_FEES[p].items()}
 
     if up is None:
-        st.info("Upload your calculator workbook in the sidebar to begin. It needs OMS SKU, PWN and Selling Price columns.")
+        st.info("Upload your Amazon calculator sheet in the left sidebar to begin. It needs OMS SKU, PWN and Selling Price columns.")
         return
 
     data = load_file(up.name, up.getvalue())
@@ -422,66 +422,65 @@ def load_flipkart(data):
     return fp.load_panels(io.BytesIO(data))
 
 
-FK_ROWS = [("GT charges (shipping)", "gt"), ("Seller price (after GT)", "seller_price"), ("Commission", "comm"),
+FK_ROWS = [("GT charges (shipping)", "gt"), ("Seller price", "seller_price"), ("Commission", "comm"),
            ("Fixed fee", "fixed"), ("Pick and pack", "pick"), ("Collection fee", "coll"), ("Total expenses", "expenses"),
            ("Input GST on fees", "input_gst"), ("TCS and TDS", "tcs"), ("Bank settlement", "bank"),
            ("Settlement after output GST", "after_gst"), ("Total PWN cost", "cost"), ("Amount over PWN", "over_pwn")]
 
 
-def fk_value(row, price, price_is):
-    """Return computed numbers for one panel row. price_is: 'listing' or 'seller'."""
-    lp = price if price_is == "listing" else fp.listing_from_seller_price(row, price)
-    if lp is None:
-        return None
-    c = fp.compute(row, lp)
-    return {k: float(np.asarray(v).reshape(-1)[0]) for k, v in c.items()}
+def fk_value(row, seller_price):
+    """Bank settlement for a seller price in one panel. The sheet derives everything from the
+    listing price (seller price = listing price minus GT charges), so find that listing price first."""
+    grid = np.arange(1, 30001, dtype=float)
+    sp = grid - slab(row["gt"], grid)
+    i = int(np.argmin(np.abs(sp - seller_price)))
+    lp = float(grid[i])
+    c = compute(row, lp)
+    out = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in c.items()}
+    out["exact"] = bool(abs(sp[i] - seller_price) < 0.005)
+    return out
 
 
-def flipkart_tab():
-    st.caption("Type a selling price once and see the Flipkart bank settlement in every panel. Rules come from your Flipkart workbook.")
-    up = st.file_uploader("Flipkart calculator workbook (.xlsx)", type=["xlsx", "xlsm"], key="fk-up")
-    if up is None:
-        st.info("Upload your Flipkart workbook (KALINI, Main Price YG, Tasrika, Old YG sheets).")
+def flipkart_tab(fk_file):
+    st.caption("Type a seller price once and see the Flipkart bank settlement in every panel. The rules come from your Flipkart workbook.")
+    if fk_file is None:
+        st.info("Upload your Flipkart workbook in the left sidebar (sheets: KALINI, Main Price YG, Tasrika, Old YG).")
         return
-    panels = load_flipkart(up.getvalue())
+    panels = load_flipkart(fk_file.getvalue())
     if not panels:
         st.error("No panel sheets found. Each sheet needs OMS SKU and GT Charges columns.")
         return
     st.caption("Panels loaded: " + ", ".join(f"{k} ({len(v):,} SKUs)" for k, v in panels.items()))
-    price_is = st.radio("The price I type is the", ["listing", "seller"], horizontal=True,
-                        format_func=lambda x: "Selling / listing price (customer pays)" if x == "listing" else "Seller price (listing price minus GT charges)")
 
-    # ---- one SKU
-    st.subheader("Check one SKU in all panels")
+    st.subheader("Bank settlement for a seller price")
     all_skus = sorted({s for d in panels.values() for s in d})
     sku = st.selectbox("OMS SKU", all_skus, index=None, placeholder="Type to search", key="fk-sku")
     if sku:
         present = {p: d[sku] for p, d in panels.items() if sku in d}
-        default = float(next(iter(present.values()))["price"])
-        price = st.number_input("Price (₹)", min_value=1.0, max_value=30000.0, step=1.0, value=default, key=f"fk-price-{sku}-{price_is}")
+        first = next(iter(present.values()))
+        default = float(first["price"] - slab(first["gt"], first["price"]))
+        price = st.number_input("Seller price (₹)", min_value=1.0, max_value=30000.0, step=1.0,
+                                value=default, key=f"fk-price-{sku}")
         cols = st.columns(len(present))
         table = {}
         for col, (p, row) in zip(cols, present.items()):
-            v = fk_value(row, price, price_is)
+            v = fk_value(row, price)
+            table[p] = v
             with col:
                 st.markdown(f"**{p}**")
-                if v is None:
-                    st.warning("No listing price gives that seller price in this panel.")
-                    continue
                 st.metric("Bank settlement", rs(v["bank"]))
-                st.caption(f"Listing price {rs(v['lp'])} · over PWN {rs(v['over_pwn'])} ({v['pct'] * 100:.1f}%)")
-            table[p] = v
-        if table:
-            df = pd.DataFrame({p: {lab: v[k] for lab, k in FK_ROWS} | {"Listing price": v["lp"]} for p, v in table.items()})
-            df = df.loc[["Listing price"] + [lab for lab, _ in FK_ROWS]]
-            st.dataframe(df.style.format("{:,.2f}"), width="stretch")
+                st.caption(f"Amount over PWN {rs(v['over_pwn'])} ({v['pct'] * 100:.1f}%)")
+                if not v["exact"]:
+                    st.caption(f"No exact match in this panel. Used seller price {rs(v['seller_price'])}.")
+        df = pd.DataFrame({p: {"Seller price": v["seller_price"], "Listing price": v["lp"]}
+                           | {lab: v[k] for lab, k in FK_ROWS if k != "seller_price"} for p, v in table.items()})
+        st.dataframe(df.style.format("{:,.2f}"), width="stretch")
         missing = [p for p in panels if p not in present]
         if missing:
-            st.caption("Not listed in: " + ", ".join(missing))
+            st.caption("This SKU is not listed in: " + ", ".join(missing))
 
-    # ---- bulk import
-    st.subheader("Import an Excel with OMS SKU and price")
-    st.caption("Upload a sheet with an OMS SKU column and a price column. You get back the bank settlement for every SKU in every panel.")
+    st.subheader("Import an Excel with OMS SKU and seller price")
+    st.caption("Upload a sheet with an OMS SKU column and a seller price column. You get the bank settlement for every SKU in every panel.")
     tpl = io.BytesIO()
     pd.DataFrame({"OMS SKU": ["1001YKBEIGE-3XL"], "Seller Price": [857]}).to_excel(tpl, index=False)
     st.download_button("Download blank template", tpl.getvalue(), "price_import_template.xlsx",
@@ -497,27 +496,23 @@ def flipkart_tab():
     cols = [str(c) for c in df.columns]
     low = [c.lower() for c in cols]
     guess_o = next((i for i, c in enumerate(low) if "oms" in c), 0)
-    guess_p = next((i for i, c in enumerate(low) if "seller price" in c or "selling price" in c or "listing" in c), None)
+    guess_p = next((i for i, c in enumerate(low) if "seller price" in c), None)
     if guess_p is None:
         guess_p = next((i for i, c in enumerate(low) if "price" in c), min(1, len(cols) - 1))
     c1, c2 = st.columns(2)
     ocol = c1.selectbox("OMS SKU column", cols, index=guess_o)
-    pcol = c2.selectbox("Price column", cols, index=guess_p)
-    imp_is = st.radio("The prices in this column are the", ["listing", "seller"], horizontal=True, key="fk-imp-is",
-                      index=1 if "seller" in pcol.lower() else 0,
-                      format_func=lambda x: "Selling / listing price (customer pays)" if x == "listing" else "Seller price (listing price minus GT charges)")
+    pcol = c2.selectbox("Seller price column", cols, index=guess_p)
     work = df[[ocol, pcol]].copy()
-    work.columns = ["OMS SKU", "Price"]
+    work.columns = ["OMS SKU", "Seller price"]
     work["OMS SKU"] = work["OMS SKU"].astype(str).str.strip()
-    work["Price"] = pd.to_numeric(work["Price"], errors="coerce")
-    work = work[work["Price"].notna() & (work["OMS SKU"] != "")]
+    work["Seller price"] = pd.to_numeric(work["Seller price"], errors="coerce")
+    work = work[work["Seller price"].notna() & (work["OMS SKU"] != "")]
     out = []
     for _, w in work.iterrows():
-        rec = {"OMS SKU": w["OMS SKU"], "Price": w["Price"]}
+        rec = {"OMS SKU": w["OMS SKU"], "Seller price": w["Seller price"]}
         for p, d in panels.items():
             row = d.get(w["OMS SKU"])
-            v = fk_value(row, w["Price"], imp_is) if row else None
-            rec[f"{p} listing price"] = v["lp"] if v else None
+            v = fk_value(row, w["Seller price"]) if row else None
             rec[f"{p} bank settlement"] = round(v["bank"], 2) if v else None
             rec[f"{p} amount over PWN"] = round(v["over_pwn"], 2) if v else None
         out.append(rec)
@@ -530,11 +525,15 @@ def flipkart_tab():
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-
 # ---------------------------------------------------------------- main
 st.title("Portal price calculator")
-tab1, tab2 = st.tabs(["Amazon, Myntra, Flipkart", "Flipkart panels"])
+with st.sidebar:
+    st.header("Upload sheets")
+    amazon_up = st.file_uploader("Amazon calculator (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"])
+    fk_up = st.file_uploader("Flipkart workbook (.xlsx)", type=["xlsx", "xlsm"])
+    st.divider()
+tab1, tab2 = st.tabs(["Amazon, Myntra, Flipkart", "Flipkart bank settlement"])
 with tab1:
-    marketplace_tab()
+    marketplace_tab(amazon_up)
 with tab2:
-    flipkart_tab()
+    flipkart_tab(fk_up)
