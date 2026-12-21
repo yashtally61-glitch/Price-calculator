@@ -422,27 +422,21 @@ def load_flipkart(data):
     return fp.load_panels(io.BytesIO(data))
 
 
-FK_ROWS = [("GT charges (shipping)", "gt"), ("Seller price", "seller_price"), ("Commission", "comm"),
-           ("Fixed fee", "fixed"), ("Pick and pack", "pick"), ("Collection fee", "coll"), ("Total expenses", "expenses"),
-           ("Input GST on fees", "input_gst"), ("TCS and TDS", "tcs"), ("Bank settlement", "bank"),
-           ("Settlement after output GST", "after_gst"), ("Total PWN cost", "cost"), ("Amount over PWN", "over_pwn")]
+def fk_value(row, listing_price):
+    """Listing price -> minus GT charges = seller price -> fees, GST, TCS -> bank settlement (same steps as the sheet)."""
+    c = compute(row, listing_price)
+    return {k: float(np.asarray(v).reshape(-1)[0]) for k, v in c.items()}
 
 
-def fk_value(row, seller_price):
-    """Bank settlement for a seller price in one panel. The sheet derives everything from the
-    listing price (seller price = listing price minus GT charges), so find that listing price first."""
-    grid = np.arange(1, 30001, dtype=float)
-    sp = grid - slab(row["gt"], grid)
-    i = int(np.argmin(np.abs(sp - seller_price)))
-    lp = float(grid[i])
-    c = compute(row, lp)
-    out = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in c.items()}
-    out["exact"] = bool(abs(sp[i] - seller_price) < 0.005)
-    return out
+FK_STEPS = [("Listing price", "lp"), ("less GT charges", "gt"), ("Seller price (listing minus GT)", "seller_price"),
+            ("Commission", "comm"), ("Fixed fee", "fixed"), ("Pick and pack", "pick"), ("Collection fee", "coll"),
+            ("Total expenses", "expenses"), ("Input GST on fees", "input_gst"), ("TCS and TDS", "tcs"),
+            ("Bank settlement", "bank"), ("Settlement after output GST", "after_gst"),
+            ("Total PWN cost", "cost"), ("Amount over PWN", "over_pwn")]
 
 
 def flipkart_tab(fk_file):
-    st.caption("Type a seller price once and see the Flipkart bank settlement in every panel. The rules come from your Flipkart workbook.")
+    st.caption("Type the listing price once. Each panel takes off its own GT charges to get the seller price, then works out the bank settlement. Rules come from your Flipkart workbook.")
     if fk_file is None:
         st.info("Upload your Flipkart workbook in the left sidebar (sheets: KALINI, Main Price YG, Tasrika, Old YG).")
         return
@@ -452,14 +446,13 @@ def flipkart_tab(fk_file):
         return
     st.caption("Panels loaded: " + ", ".join(f"{k} ({len(v):,} SKUs)" for k, v in panels.items()))
 
-    st.subheader("Bank settlement for a seller price")
+    st.subheader("Bank settlement for a listing price")
     all_skus = sorted({s for d in panels.values() for s in d})
     sku = st.selectbox("OMS SKU", all_skus, index=None, placeholder="Type to search", key="fk-sku")
     if sku:
         present = {p: d[sku] for p, d in panels.items() if sku in d}
-        first = next(iter(present.values()))
-        default = float(first["price"] - slab(first["gt"], first["price"]))
-        price = st.number_input("Seller price (₹)", min_value=1.0, max_value=30000.0, step=1.0,
+        default = float(next(iter(present.values()))["price"])
+        price = st.number_input("Listing price (₹)", min_value=1.0, max_value=30000.0, step=1.0,
                                 value=default, key=f"fk-price-{sku}")
         cols = st.columns(len(present))
         table = {}
@@ -469,20 +462,17 @@ def flipkart_tab(fk_file):
             with col:
                 st.markdown(f"**{p}**")
                 st.metric("Bank settlement", rs(v["bank"]))
-                st.caption(f"Amount over PWN {rs(v['over_pwn'])} ({v['pct'] * 100:.1f}%)")
-                if not v["exact"]:
-                    st.caption(f"No exact match in this panel. Used seller price {rs(v['seller_price'])}.")
-        df = pd.DataFrame({p: {"Seller price": v["seller_price"], "Listing price": v["lp"]}
-                           | {lab: v[k] for lab, k in FK_ROWS if k != "seller_price"} for p, v in table.items()})
+                st.caption(f"Seller price {rs(v['seller_price'])} (listing {rs(v['lp'])} less GT {rs(v['gt'])}) · over PWN {rs(v['over_pwn'])} ({v['pct'] * 100:.1f}%)")
+        df = pd.DataFrame({p: {lab: v[k] for lab, k in FK_STEPS} for p, v in table.items()})
         st.dataframe(df.style.format("{:,.2f}"), width="stretch")
         missing = [p for p in panels if p not in present]
         if missing:
             st.caption("This SKU is not listed in: " + ", ".join(missing))
 
-    st.subheader("Import an Excel with OMS SKU and seller price")
-    st.caption("Upload a sheet with an OMS SKU column and a seller price column. You get the bank settlement for every SKU in every panel.")
+    st.subheader("Import an Excel with OMS SKU and listing price")
+    st.caption("Upload a sheet with an OMS SKU column and a listing price column. You get the seller price and bank settlement for every SKU in every panel.")
     tpl = io.BytesIO()
-    pd.DataFrame({"OMS SKU": ["1001YKBEIGE-3XL"], "Seller Price": [857]}).to_excel(tpl, index=False)
+    pd.DataFrame({"OMS SKU": ["1001YKBEIGE-3XL"], "Listing Price": [969]}).to_excel(tpl, index=False)
     st.download_button("Download blank template", tpl.getvalue(), "price_import_template.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     imp = st.file_uploader("Price sheet (.xlsx or .csv)", type=["xlsx", "csv"], key="fk-imp")
@@ -496,23 +486,24 @@ def flipkart_tab(fk_file):
     cols = [str(c) for c in df.columns]
     low = [c.lower() for c in cols]
     guess_o = next((i for i, c in enumerate(low) if "oms" in c), 0)
-    guess_p = next((i for i, c in enumerate(low) if "seller price" in c), None)
+    guess_p = next((i for i, c in enumerate(low) if "listing" in c or "selling" in c), None)
     if guess_p is None:
         guess_p = next((i for i, c in enumerate(low) if "price" in c), min(1, len(cols) - 1))
     c1, c2 = st.columns(2)
     ocol = c1.selectbox("OMS SKU column", cols, index=guess_o)
-    pcol = c2.selectbox("Seller price column", cols, index=guess_p)
+    pcol = c2.selectbox("Listing price column", cols, index=guess_p)
     work = df[[ocol, pcol]].copy()
-    work.columns = ["OMS SKU", "Seller price"]
+    work.columns = ["OMS SKU", "Listing price"]
     work["OMS SKU"] = work["OMS SKU"].astype(str).str.strip()
-    work["Seller price"] = pd.to_numeric(work["Seller price"], errors="coerce")
-    work = work[work["Seller price"].notna() & (work["OMS SKU"] != "")]
+    work["Listing price"] = pd.to_numeric(work["Listing price"], errors="coerce")
+    work = work[work["Listing price"].notna() & (work["OMS SKU"] != "")]
     out = []
     for _, w in work.iterrows():
-        rec = {"OMS SKU": w["OMS SKU"], "Seller price": w["Seller price"]}
+        rec = {"OMS SKU": w["OMS SKU"], "Listing price": w["Listing price"]}
         for p, d in panels.items():
             row = d.get(w["OMS SKU"])
-            v = fk_value(row, w["Seller price"]) if row else None
+            v = fk_value(row, w["Listing price"]) if row else None
+            rec[f"{p} seller price"] = round(v["seller_price"], 2) if v else None
             rec[f"{p} bank settlement"] = round(v["bank"], 2) if v else None
             rec[f"{p} amount over PWN"] = round(v["over_pwn"], 2) if v else None
         out.append(rec)
