@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import flipkart_panels as fp
+
 st.set_page_config(page_title="Portal price calculator", layout="wide")
 
 PORTALS = ["Amazon", "Myntra", "Flipkart"]
@@ -172,118 +174,241 @@ def rs(x):
 
 
 # ---------------------------------------------------------------- UI
-st.title("Portal price calculator")
-st.caption("Pick an OMS SKU and compare price, bank settlement and profit on Amazon, Myntra and Flipkart.")
+def marketplace_tab():
+    st.caption("Pick an OMS SKU and compare price, bank settlement and profit on Amazon, Myntra and Flipkart.")
+    with st.sidebar:
+        up = st.file_uploader("Amazon calculator sheet (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"])
+        margin = st.number_input("Target profit % of price", 0.0, 80.0, 12.0, 0.5)
+        cost_key = st.selectbox("Cost used", ["k", "pwn"], format_func=lambda x: "PWN + 50 (sheet)" if x == "k" else "PWN only")
+        end9 = st.selectbox("Price ending", [True, False], format_func=lambda x: "Ends in 9" if x else "Exact rupee")
+        with st.expander("Myntra and Flipkart fee settings"):
+            st.caption("Placeholder rates. Replace with your real rate cards. Amazon uses the sheet's rules.")
+            fees = {}
+            for p in ("Myntra", "Flipkart"):
+                st.markdown(f"**{p}**")
+                fees[p] = {k: st.number_input(f"{FEE_LABELS[k]} ({p})", value=float(v), step=0.5, key=f"{p}-{k}")
+                           for k, v in DEFAULT_FEES[p].items()}
 
-with st.sidebar:
-    up = st.file_uploader("Calculator sheet (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"])
-    margin = st.number_input("Target profit % of price", 0.0, 80.0, 12.0, 0.5)
-    cost_key = st.selectbox("Cost used", ["k", "pwn"], format_func=lambda x: "PWN + 50 (sheet)" if x == "k" else "PWN only")
-    end9 = st.selectbox("Price ending", [True, False], format_func=lambda x: "Ends in 9" if x else "Exact rupee")
-    with st.expander("Myntra and Flipkart fee settings"):
-        st.caption("Placeholder rates. Replace with your real rate cards. Amazon uses the sheet's rules.")
-        fees = {}
-        for p in ("Myntra", "Flipkart"):
-            st.markdown(f"**{p}**")
-            fees[p] = {k: st.number_input(f"{FEE_LABELS[k]} ({p})", value=float(v), step=0.5, key=f"{p}-{k}")
-                       for k, v in DEFAULT_FEES[p].items()}
+    if up is None:
+        st.info("Upload your calculator workbook in the sidebar to begin. It needs OMS SKU, PWN and Selling Price columns.")
+        return
 
-if up is None:
-    st.info("Upload your calculator workbook in the sidebar to begin. It needs OMS SKU, PWN and Selling Price columns.")
-    st.stop()
+    data = load_file(up.name, up.getvalue())
+    if data is None or data.empty:
+        st.error("No calculator rows found. The sheet needs OMS SKU, PWN and Selling Price columns.")
+        return
 
-data = load_file(up.name, up.getvalue())
-if data is None or data.empty:
-    st.error("No calculator rows found. The sheet needs OMS SKU, PWN and Selling Price columns.")
-    st.stop()
+    first = data.drop_duplicates("oms", keep="first").set_index("oms", drop=False)
+    st.caption(f"Loaded {len(first):,} OMS SKUs.")
+    sku = st.selectbox("OMS SKU", first.index.tolist(), index=None, placeholder="Type to search, e.g. 1001YKBEIGE-3XL")
+    if not sku:
+        return
 
-first = data.drop_duplicates("oms", keep="first").set_index("oms", drop=False)
-st.caption(f"Loaded {len(first):,} OMS SKUs.")
-sku = st.selectbox("OMS SKU", first.index.tolist(), index=None, placeholder="Type to search, e.g. 1001YKBEIGE-3XL")
-if not sku:
-    st.stop()
+    r = first.loc[sku]
+    dups = data[data["oms"] == sku]
+    st.write(f"**{sku}** · {r['cat']} · PWN {rs(r['pwn'])} · sheet price {rs(r['sp'])}"
+             + (f" · live price {rs(r['live'])}" if pd.notna(r["live"]) else ""))
+    st.caption("Seller SKUs: " + ", ".join(map(str, dups["seller"])) + " · ASIN: " + ", ".join(map(str, dups["asin"])))
 
-r = first.loc[sku]
-dups = data[data["oms"] == sku]
-st.write(f"**{sku}** · {r['cat']} · PWN {rs(r['pwn'])} · sheet price {rs(r['sp'])}"
-         + (f" · live price {rs(r['live'])}" if pd.notna(r["live"]) else ""))
-st.caption("Seller SKUs: " + ", ".join(map(str, dups["seller"])) + " · ASIN: " + ", ".join(map(str, dups["asin"])))
+    target, sheet = {}, {}
+    for p in PORTALS:
+        sp = solve(p, r, margin, fees, cost_key, end9)
+        target[p] = one(p, r, sp, fees, cost_key) if sp else None
+        sheet[p] = one(p, r, r["sp"], fees, cost_key)
 
-target, sheet = {}, {}
-for p in PORTALS:
-    sp = solve(p, r, margin, fees, cost_key, end9)
-    target[p] = one(p, r, sp, fees, cost_key) if sp else None
-    sheet[p] = one(p, r, r["sp"], fees, cost_key)
+    st.subheader("Change the selling price")
+    st.caption("Type any price in a box. Fees, bank settlement, profit and margin update straight away, like the Amazon Revenue Calculator.")
+    start = st.radio("Boxes start from", ["Target-margin price", "Sheet price"], horizontal=True)
 
-st.subheader("Change the selling price")
-st.caption("Type any price in a box. Fees, bank settlement, profit and margin update straight away, like the Amazon Revenue Calculator.")
-start = st.radio("Boxes start from", ["Target-margin price", "Sheet price"], horizontal=True)
+    GROUPS = {
+        "Portal commission and closing fees": ["Commission", "Closing fee", "Fixed fee", "Collection fee"],
+        "Shipping and fulfilment": ["Shipping", "Shipping (after 50% waiver)", "Pick and pack"],
+        "Storage": ["Storage"],
+        "Taxes on fees (GST)": ["GST on fees"],
+    }
+    cols = st.columns(3)
+    for col, p in zip(cols, PORTALS):
+        with col:
+            default = (target[p]["sp"] if (start.startswith("Target") and target[p]) else float(r["sp"]))
+            st.markdown(f"### {p}")
+            price = st.number_input("Item price (₹)", min_value=1.0, max_value=float(MAX_PRICE), step=1.0,
+                                    value=float(default), key=f"price-{p}-{sku}-{start}-{margin}-{cost_key}-{end9}")
+            c = one(p, r, price, fees, cost_key)
+            lines = dict(c["lines"])
+            for g, names in GROUPS.items():
+                tot = sum(lines.get(n, 0.0) for n in names)
+                if any(n in lines for n in names):
+                    with st.expander(f"{g}  {rs(tot)}"):
+                        for n in names:
+                            if n in lines:
+                                st.write(f"{n}: {rs(lines[n])}")
+            st.markdown(f"**Total fees:** {rs(c['fees'])}")
+            st.metric("Bank settlement", rs(c["settle"]))
+            with st.expander(f"Your costs  {rs(c['cost'] + c['ret'] + c['other'])}"):
+                st.write(f"Product cost: {rs(c['cost'])}")
+                st.write(f"Return charges: {rs(c['ret'])}")
+                if c["other"]:
+                    st.write(f"Shipment and storage charges: {rs(c['other'])}")
+            m1, m2 = st.columns(2)
+            m1.metric("Net profit", rs(c["profit"]))
+            m2.metric("Net margin", f"{c['profit'] / price * 100:.2f}%")
 
-GROUPS = {
-    "Portal commission and closing fees": ["Commission", "Closing fee", "Fixed fee", "Collection fee"],
-    "Shipping and fulfilment": ["Shipping", "Shipping (after 50% waiver)", "Pick and pack"],
-    "Storage": ["Storage"],
-    "Taxes on fees (GST)": ["GST on fees"],
-}
-cols = st.columns(3)
-for col, p in zip(cols, PORTALS):
-    with col:
-        default = (target[p]["sp"] if (start.startswith("Target") and target[p]) else float(r["sp"]))
-        st.markdown(f"### {p}")
-        price = st.number_input("Item price (₹)", min_value=1.0, max_value=float(MAX_PRICE), step=1.0,
-                                value=float(default), key=f"price-{p}-{sku}-{start}-{margin}-{cost_key}-{end9}")
-        c = one(p, r, price, fees, cost_key)
-        lines = dict(c["lines"])
-        for g, names in GROUPS.items():
-            tot = sum(lines.get(n, 0.0) for n in names)
-            if any(n in lines for n in names):
-                with st.expander(f"{g}  {rs(tot)}"):
-                    for n in names:
-                        if n in lines:
-                            st.write(f"{n}: {rs(lines[n])}")
-        st.markdown(f"**Total fees:** {rs(c['fees'])}")
-        st.metric("Bank settlement", rs(c["settle"]))
-        with st.expander(f"Your costs  {rs(c['cost'] + c['ret'] + c['other'])}"):
-            st.write(f"Product cost: {rs(c['cost'])}")
-            st.write(f"Return charges: {rs(c['ret'])}")
-            if c["other"]:
-                st.write(f"Shipment and storage charges: {rs(c['other'])}")
-        m1, m2 = st.columns(2)
-        m1.metric("Net profit", rs(c["profit"]))
-        m2.metric("Net margin", f"{c['profit'] / price * 100:.2f}%")
-
-# all sizes of the same style
-sibs = first[first["parent"] == r["parent"]]
-if len(sibs) > 1:
-    st.subheader("All sizes of this style")
-    st.caption(f"{r['parent']} · price and bank settlement at {margin:g}% profit")
-    out = []
-    for _, s in sibs.iterrows():
-        row = {"OMS SKU": s["oms"], "PWN": s["pwn"], "Sheet price": s["sp"]}
-        for p in PORTALS:
-            sp = solve(p, s, margin, fees, cost_key, end9)
-            row[f"{p} price"] = sp
-            row[f"{p} settles"] = one(p, s, sp, fees, cost_key)["settle"] if sp else None
-        out.append(row)
-    st.dataframe(pd.DataFrame(out), width="stretch", hide_index=True)
-
-# bulk export
-with st.expander("Download prices for every SKU"):
-    if st.button("Build Excel for all SKUs"):
-        bulk = []
-        bar = st.progress(0.0)
-        for i, (_, s) in enumerate(first.iterrows()):
-            row = {"OMS SKU": s["oms"], "Parent": s["parent"], "PWN": s["pwn"], "Sheet price": s["sp"]}
+    # all sizes of the same style
+    sibs = first[first["parent"] == r["parent"]]
+    if len(sibs) > 1:
+        st.subheader("All sizes of this style")
+        st.caption(f"{r['parent']} · price and bank settlement at {margin:g}% profit")
+        out = []
+        for _, s in sibs.iterrows():
+            row = {"OMS SKU": s["oms"], "PWN": s["pwn"], "Sheet price": s["sp"]}
             for p in PORTALS:
                 sp = solve(p, s, margin, fees, cost_key, end9)
                 row[f"{p} price"] = sp
-                row[f"{p} settlement"] = one(p, s, sp, fees, cost_key)["settle"] if sp else None
-                row[f"{p} profit"] = one(p, s, sp, fees, cost_key)["profit"] if sp else None
-            bulk.append(row)
-            if i % 100 == 0:
-                bar.progress(i / len(first))
-        bar.empty()
-        buf = io.BytesIO()
-        pd.DataFrame(bulk).to_excel(buf, index=False)
-        st.download_button("Download Excel", buf.getvalue(), "portal_prices.xlsx",
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                row[f"{p} settles"] = one(p, s, sp, fees, cost_key)["settle"] if sp else None
+            out.append(row)
+        st.dataframe(pd.DataFrame(out), width="stretch", hide_index=True)
+
+    # bulk export
+    with st.expander("Download prices for every SKU"):
+        if st.button("Build Excel for all SKUs"):
+            bulk = []
+            bar = st.progress(0.0)
+            for i, (_, s) in enumerate(first.iterrows()):
+                row = {"OMS SKU": s["oms"], "Parent": s["parent"], "PWN": s["pwn"], "Sheet price": s["sp"]}
+                for p in PORTALS:
+                    sp = solve(p, s, margin, fees, cost_key, end9)
+                    row[f"{p} price"] = sp
+                    row[f"{p} settlement"] = one(p, s, sp, fees, cost_key)["settle"] if sp else None
+                    row[f"{p} profit"] = one(p, s, sp, fees, cost_key)["profit"] if sp else None
+                bulk.append(row)
+                if i % 100 == 0:
+                    bar.progress(i / len(first))
+            bar.empty()
+            buf = io.BytesIO()
+            pd.DataFrame(bulk).to_excel(buf, index=False)
+            st.download_button("Download Excel", buf.getvalue(), "portal_prices.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# ---------------------------------------------------------------- Flipkart panels
+@st.cache_data(show_spinner="Reading Flipkart workbook (about 15 seconds)...")
+def load_flipkart(data):
+    return fp.load_panels(io.BytesIO(data))
+
+
+FK_ROWS = [("GT charges (shipping)", "gt"), ("Seller price (after GT)", "seller_price"), ("Commission", "comm"),
+           ("Fixed fee", "fixed"), ("Pick and pack", "pick"), ("Collection fee", "coll"), ("Total expenses", "expenses"),
+           ("Input GST on fees", "input_gst"), ("TCS and TDS", "tcs"), ("Bank settlement", "bank"),
+           ("Settlement after output GST", "after_gst"), ("Total PWN cost", "cost"), ("Amount over PWN", "over_pwn")]
+
+
+def fk_value(row, price, price_is):
+    """Return computed numbers for one panel row. price_is: 'listing' or 'seller'."""
+    lp = price if price_is == "listing" else fp.listing_from_seller_price(row, price)
+    if lp is None:
+        return None
+    c = fp.compute(row, lp)
+    return {k: float(np.asarray(v).reshape(-1)[0]) for k, v in c.items()}
+
+
+def flipkart_tab():
+    st.caption("Type a selling price once and see the Flipkart bank settlement in every panel. Rules come from your Flipkart workbook.")
+    up = st.file_uploader("Flipkart calculator workbook (.xlsx)", type=["xlsx", "xlsm"], key="fk-up")
+    if up is None:
+        st.info("Upload your Flipkart workbook (KALINI, Main Price YG, Tasrika, Old YG sheets).")
+        return
+    panels = load_flipkart(up.getvalue())
+    if not panels:
+        st.error("No panel sheets found. Each sheet needs OMS SKU and GT Charges columns.")
+        return
+    st.caption("Panels loaded: " + ", ".join(f"{k} ({len(v):,} SKUs)" for k, v in panels.items()))
+    price_is = st.radio("The price I type is the", ["listing", "seller"], horizontal=True,
+                        format_func=lambda x: "Selling / listing price (customer pays)" if x == "listing" else "Seller price (listing price minus GT charges)")
+
+    # ---- one SKU
+    st.subheader("Check one SKU in all panels")
+    all_skus = sorted({s for d in panels.values() for s in d})
+    sku = st.selectbox("OMS SKU", all_skus, index=None, placeholder="Type to search", key="fk-sku")
+    if sku:
+        present = {p: d[sku] for p, d in panels.items() if sku in d}
+        default = float(next(iter(present.values()))["price"])
+        price = st.number_input("Price (₹)", min_value=1.0, max_value=30000.0, step=1.0, value=default, key=f"fk-price-{sku}-{price_is}")
+        cols = st.columns(len(present))
+        table = {}
+        for col, (p, row) in zip(cols, present.items()):
+            v = fk_value(row, price, price_is)
+            with col:
+                st.markdown(f"**{p}**")
+                if v is None:
+                    st.warning("No listing price gives that seller price in this panel.")
+                    continue
+                st.metric("Bank settlement", rs(v["bank"]))
+                st.caption(f"Listing price {rs(v['lp'])} · over PWN {rs(v['over_pwn'])} ({v['pct'] * 100:.1f}%)")
+            table[p] = v
+        if table:
+            df = pd.DataFrame({p: {lab: v[k] for lab, k in FK_ROWS} | {"Listing price": v["lp"]} for p, v in table.items()})
+            df = df.loc[["Listing price"] + [lab for lab, _ in FK_ROWS]]
+            st.dataframe(df.style.format("{:,.2f}"), width="stretch")
+        missing = [p for p in panels if p not in present]
+        if missing:
+            st.caption("Not listed in: " + ", ".join(missing))
+
+    # ---- bulk import
+    st.subheader("Import an Excel with OMS SKU and price")
+    st.caption("Upload a sheet with an OMS SKU column and a price column. You get back the bank settlement for every SKU in every panel.")
+    tpl = io.BytesIO()
+    pd.DataFrame({"OMS SKU": ["1001YKBEIGE-3XL"], "Seller Price": [857]}).to_excel(tpl, index=False)
+    st.download_button("Download blank template", tpl.getvalue(), "price_import_template.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    imp = st.file_uploader("Price sheet (.xlsx or .csv)", type=["xlsx", "csv"], key="fk-imp")
+    if imp is None:
+        return
+    try:
+        df = pd.read_csv(imp) if imp.name.lower().endswith(".csv") else pd.read_excel(imp)
+    except Exception:
+        st.error("Could not read that file.")
+        return
+    cols = [str(c) for c in df.columns]
+    low = [c.lower() for c in cols]
+    guess_o = next((i for i, c in enumerate(low) if "oms" in c), 0)
+    guess_p = next((i for i, c in enumerate(low) if "seller price" in c or "selling price" in c or "listing" in c), None)
+    if guess_p is None:
+        guess_p = next((i for i, c in enumerate(low) if "price" in c), min(1, len(cols) - 1))
+    c1, c2 = st.columns(2)
+    ocol = c1.selectbox("OMS SKU column", cols, index=guess_o)
+    pcol = c2.selectbox("Price column", cols, index=guess_p)
+    imp_is = st.radio("The prices in this column are the", ["listing", "seller"], horizontal=True, key="fk-imp-is",
+                      index=1 if "seller" in pcol.lower() else 0,
+                      format_func=lambda x: "Selling / listing price (customer pays)" if x == "listing" else "Seller price (listing price minus GT charges)")
+    work = df[[ocol, pcol]].copy()
+    work.columns = ["OMS SKU", "Price"]
+    work["OMS SKU"] = work["OMS SKU"].astype(str).str.strip()
+    work["Price"] = pd.to_numeric(work["Price"], errors="coerce")
+    work = work[work["Price"].notna() & (work["OMS SKU"] != "")]
+    out = []
+    for _, w in work.iterrows():
+        rec = {"OMS SKU": w["OMS SKU"], "Price": w["Price"]}
+        for p, d in panels.items():
+            row = d.get(w["OMS SKU"])
+            v = fk_value(row, w["Price"], imp_is) if row else None
+            rec[f"{p} listing price"] = v["lp"] if v else None
+            rec[f"{p} bank settlement"] = round(v["bank"], 2) if v else None
+            rec[f"{p} amount over PWN"] = round(v["over_pwn"], 2) if v else None
+        out.append(rec)
+    res = pd.DataFrame(out)
+    st.write(f"{len(res):,} rows calculated.")
+    st.dataframe(res, width="stretch", hide_index=True)
+    buf = io.BytesIO()
+    res.to_excel(buf, index=False)
+    st.download_button("Download result Excel", buf.getvalue(), "flipkart_settlement.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+
+# ---------------------------------------------------------------- main
+st.title("Portal price calculator")
+tab1, tab2 = st.tabs(["Amazon, Myntra, Flipkart", "Flipkart panels"])
+with tab1:
+    marketplace_tab()
+with tab2:
+    flipkart_tab()
