@@ -10,9 +10,135 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-import flipkart_panels as fp
+import re
+import openpyxl
 
 st.set_page_config(page_title="Portal price calculator", layout="wide")
+
+# ---------------------------------------------------------------- Flipkart panel engine
+# Reads the Flipkart workbook and rebuilds each sheet's own slab rules from its formulas.
+
+SLAB_RE = re.compile(r"IF\(\s*[A-Z]+\d+\s*(<=|<|>=|>)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*[,)]")
+OPS = {"<=": np.less_equal, "<": np.less, ">=": np.greater_equal, ">": np.greater}
+_cache = {}
+
+
+def parse_slabs(formula):
+    """'=IF(AB2<500,0,IF(AB2<800,2,...))' -> [(op, limit, value), ...]. Falling through gives 0, like Excel's FALSE."""
+    key = re.sub(r"(?<=[A-Z])\d+", "#", formula)
+    if key not in _cache:
+        _cache[key] = [(m.group(1), float(m.group(2)), float(m.group(3))) for m in SLAB_RE.finditer(formula)]
+    return _cache[key]
+
+
+def slab(slabs, x):
+    """Evaluate slab list at price(s) x (scalar or numpy array); first matching condition wins."""
+    x = np.asarray(x, dtype=float)
+    out = np.zeros_like(x)
+    done = np.zeros(x.shape, dtype=bool)
+    for op, lim, val in slabs:
+        hit = OPS[op](x, lim) & ~done
+        out = np.where(hit, val, out)
+        done |= hit
+    return out
+
+
+def _n(h):
+    return " ".join(str(h or "").split())
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) else 0.0
+
+
+COST_HEADERS = ["PWN + 10% SKU", "PWN + 50₹", "Ads Amount", "Return", "Expenses Charge + Label", "Discount"]
+
+
+def load_panels(path_or_file):
+    wf = openpyxl.load_workbook(path_or_file, read_only=True)
+    path_or_file.seek(0) if hasattr(path_or_file, "seek") else None
+    wv = openpyxl.load_workbook(path_or_file, read_only=True, data_only=True)
+    panels = {}
+    for name in wf.sheetnames:
+        rf = list(wf[name].iter_rows(values_only=True))
+        rv = list(wv[name].iter_rows(values_only=True))
+        if not rf:
+            continue
+        head = [_n(h) for h in rf[0]]
+        if "OMS SKU" not in head or "GT Charges" not in head:
+            continue
+        ix = {}
+        for i, h in enumerate(head):
+            ix.setdefault(h, i)
+        price_col = ix.get("Selling Price", ix.get("Listing Price"))
+        if price_col is None:
+            continue
+        pct_mode = "new commison" in ix
+        comm_col = ix["new commison"] if pct_mode else ix.get("Comm.")
+        cost_cols = [ix[h] for h in COST_HEADERS if h in ix]
+        roy_col = ix.get("Royalty 5%")
+        status_col = ix.get("Status", ix.get("Stutas"))
+        data = {}
+        for f, v in zip(rf[1:], rv[1:]):
+            oms = v[ix["OMS SKU"]] or f[ix["OMS SKU"]]
+            if not oms or str(oms).startswith("="):
+                continue
+            oms = str(oms).strip()
+            if oms in data:
+                data[oms]["dups"] += 1
+                continue
+            roy = 0.0
+            if roy_col is not None and isinstance(f[roy_col], str):
+                m = re.search(r"\*\s*(0?\.\d+)", f[roy_col])
+                roy = float(m.group(1)) if m else 0.0
+            fx = f[ix["Fixed Fee"]]
+            data[oms] = dict(
+                oms=oms, seller=f[ix.get("Seller SKU Id", 0)], parent=f[ix.get("Parent SKU")],
+                cat=v[ix.get("fk-Category", ix.get("Category", 0))] if ("fk-Category" in ix or "Category" in ix) else "",
+                status=(v[status_col] if status_col is not None else None),
+                price=_num(v[price_col]),
+                gt=parse_slabs(f[ix["GT Charges"]]) if isinstance(f[ix["GT Charges"]], str) else [("<", 1e12, _num(v[ix["GT Charges"]]))],
+                fixed=parse_slabs(fx) if isinstance(fx, str) else [("<", 1e12, _num(fx))],
+                comm_pct=parse_slabs(f[comm_col]) if (pct_mode and isinstance(f[comm_col], str)) else ([("<", 1e12, _num(v[comm_col]))] if pct_mode else None),
+                comm_flat=None if pct_mode else _num(v[comm_col]) if comm_col is not None else 0.0,
+                pick=_num(v[ix.get("Pick And Pack Fee")]) if "Pick And Pack Fee" in ix else 0.0,
+                coll=_num(v[ix.get("Collection Fee")]) if "Collection Fee" in ix else 0.0,
+                cost_fixed=sum(_num(v[c]) for c in cost_cols),
+                royalty=roy, dups=0,
+            )
+        if data:
+            panels[name.strip()] = data
+    return panels
+
+
+def compute(row, lp):
+    """Bank settlement for listing (selling) price lp, using this panel row's rules. lp may be an array."""
+    lp = np.asarray(lp, dtype=float)
+    gt = slab(row["gt"], lp)
+    sp = lp - gt                                  # 'Seller Price'
+    comm = sp * slab(row["comm_pct"], lp) / 100 if row["comm_pct"] is not None else row["comm_flat"] + 0 * lp
+    fixed = slab(row["fixed"], lp)
+    exp = comm + fixed + row["pick"] + row["coll"]
+    igst = exp * 0.18
+    tcs = sp * 0.952380952380952 * 0.6 / 100      # TCS & TDS
+    bank = sp - exp - igst - tcs
+    ogst = sp - sp * 100 / 105
+    cost = row["cost_fixed"] + row["royalty"] * lp
+    return dict(lp=lp, gt=gt, seller_price=sp, comm=comm, fixed=fixed, pick=row["pick"] + 0 * lp, coll=row["coll"] + 0 * lp,
+                expenses=exp, input_gst=igst, tcs=tcs, bank=bank, output_gst=ogst, gst_liab=ogst - igst,
+                after_gst=bank + ogst - igst, cost=cost, over_pwn=bank - cost, pct=(bank - cost) / np.where(lp == 0, np.nan, lp))
+
+
+def listing_from_seller_price(row, seller_price, hi=30000):
+    """Find the listing price whose Seller Price (listing minus GT) equals the given amount."""
+    grid = np.arange(1, hi + 1, dtype=float)
+    sp = grid - slab(row["gt"], grid)
+    hit = np.where(np.isclose(sp, seller_price, atol=0.005))[0]
+    return float(grid[hit[0]]) if len(hit) else None
+
+
+import types
+fp = types.SimpleNamespace(load_panels=load_panels, compute=compute, listing_from_seller_price=listing_from_seller_price)
 
 PORTALS = ["Amazon", "Myntra", "Flipkart"]
 MAX_PRICE = 30000
