@@ -215,35 +215,42 @@ for p in PORTALS:
     target[p] = one(p, r, sp, fees, cost_key) if sp else None
     sheet[p] = one(p, r, r["sp"], fees, cost_key)
 
+st.subheader("Change the selling price")
+st.caption("Type any price in a box. Fees, bank settlement, profit and margin update straight away, like the Amazon Revenue Calculator.")
+start = st.radio("Boxes start from", ["Target-margin price", "Sheet price"], horizontal=True)
+
+GROUPS = {
+    "Portal commission and closing fees": ["Commission", "Closing fee", "Fixed fee", "Collection fee"],
+    "Shipping and fulfilment": ["Shipping", "Shipping (after 50% waiver)", "Pick and pack"],
+    "Storage": ["Storage"],
+    "Taxes on fees (GST)": ["GST on fees"],
+}
 cols = st.columns(3)
 for col, p in zip(cols, PORTALS):
     with col:
-        t = target[p]
-        st.subheader(p)
-        st.metric(f"Selling price for {margin:g}% profit", rs(t["sp"]) if t else "-")
-        if t:
-            st.write(f"Bank settlement **{rs(t['settle'])}**")
-            st.write(f"Profit **{rs(t['profit'])}**")
-        st.caption(f"Profit at sheet price {rs(r['sp'])}: {rs(sheet[p]['profit'])}")
-
-basis = st.radio("Detail table", ["Target-margin price", "Sheet price"], horizontal=True)
-view = target if basis.startswith("Target") else sheet
-labels = ["Commission", "Closing fee", "Fixed fee", "Collection fee", "Shipping",
-          "Shipping (after 50% waiver)", "Pick and pack", "Storage", "GST on fees"]
-rows = {"Selling price": {p: view[p]["sp"] if view[p] else None for p in PORTALS}}
-for l in labels:
-    vals = {p: next((v for n, v in view[p]["lines"] if n == l), None) if view[p] else None for p in PORTALS}
-    if any(v is not None for v in vals.values()):
-        rows[l] = vals
-rows["Total fees"] = {p: view[p]["fees"] if view[p] else None for p in PORTALS}
-rows["Settlement in bank"] = {p: view[p]["settle"] if view[p] else None for p in PORTALS}
-rows["Product cost"] = {p: view[p]["cost"] if view[p] else None for p in PORTALS}
-rows["Return charges"] = {p: view[p]["ret"] if view[p] else None for p in PORTALS}
-rows["Shipment and storage charges"] = {p: view[p]["other"] if view[p] else None for p in PORTALS}
-rows["Net profit"] = {p: view[p]["profit"] if view[p] else None for p in PORTALS}
-rows["Profit % of price"] = {p: (view[p]["profit"] / view[p]["sp"] * 100) if view[p] else None for p in PORTALS}
-table = pd.DataFrame(rows).T
-st.dataframe(table.style.format(lambda v: "-" if pd.isna(v) else f"{v:,.2f}"), use_container_width=True)
+        default = (target[p]["sp"] if (start.startswith("Target") and target[p]) else float(r["sp"]))
+        st.markdown(f"### {p}")
+        price = st.number_input("Item price (₹)", min_value=1.0, max_value=float(MAX_PRICE), step=1.0,
+                                value=float(default), key=f"price-{p}-{sku}-{start}-{margin}-{cost_key}-{end9}")
+        c = one(p, r, price, fees, cost_key)
+        lines = dict(c["lines"])
+        for g, names in GROUPS.items():
+            tot = sum(lines.get(n, 0.0) for n in names)
+            if any(n in lines for n in names):
+                with st.expander(f"{g}  {rs(tot)}"):
+                    for n in names:
+                        if n in lines:
+                            st.write(f"{n}: {rs(lines[n])}")
+        st.markdown(f"**Total fees:** {rs(c['fees'])}")
+        st.metric("Bank settlement", rs(c["settle"]))
+        with st.expander(f"Your costs  {rs(c['cost'] + c['ret'] + c['other'])}"):
+            st.write(f"Product cost: {rs(c['cost'])}")
+            st.write(f"Return charges: {rs(c['ret'])}")
+            if c["other"]:
+                st.write(f"Shipment and storage charges: {rs(c['other'])}")
+        m1, m2 = st.columns(2)
+        m1.metric("Net profit", rs(c["profit"]))
+        m2.metric("Net margin", f"{c['profit'] / price * 100:.2f}%")
 
 # all sizes of the same style
 sibs = first[first["parent"] == r["parent"]]
@@ -258,7 +265,7 @@ if len(sibs) > 1:
             row[f"{p} price"] = sp
             row[f"{p} settles"] = one(p, s, sp, fees, cost_key)["settle"] if sp else None
         out.append(row)
-    st.dataframe(pd.DataFrame(out), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(out), width="stretch", hide_index=True)
 
 # bulk export
 with st.expander("Download prices for every SKU"):
